@@ -412,3 +412,126 @@ def update_sync_status(latest_season: int, latest_week: int, status: str = "read
         "error": error,
         "last_synced_at": datetime.now(timezone.utc).isoformat(),
     }).execute()
+
+
+# ---------------------------------------------------------------------------
+# Player Comparison
+# ---------------------------------------------------------------------------
+
+_PLAYER_SEARCH_CACHE = {}
+
+
+def search_players(q: str, position: Optional[str] = None,
+                   season: Optional[int] = None, limit: int = 20) -> list:
+    """Search players by display name (or team) across player_game_stats.
+
+    Returns unique player records sorted by games played descending.
+    """
+    q_clean = q.strip().lower()
+    client = get_client()
+
+    try:
+        query = (
+            client.table("player_game_stats")
+            .select("player_id, player_display_name, team, position, position_group, season")
+            .ilike("player_display_name", f"%{q_clean}%")
+        )
+        if season is not None:
+            query = query.eq("season", int(season))
+        if position:
+            query = query.eq("position", position.upper())
+
+        response = query.limit(500).execute()
+        rows = response.data or []
+
+        # De-duplicate: group by player_id + position, track game count and latest season
+        seen: dict = {}
+        for r in rows:
+            pid = r.get("player_id") or r.get("player_display_name")
+            key = (pid, r.get("position", ""))
+            if key not in seen:
+                seen[key] = {
+                    "player_id": pid,
+                    "name": r.get("player_display_name", "Unknown"),
+                    "team": r.get("team", ""),
+                    "position": r.get("position", ""),
+                    "position_group": r.get("position_group", ""),
+                    "games_played": 0,
+                    "seasons": [],
+                }
+            seen[key]["games_played"] += 1
+            s = r.get("season")
+            if s and s not in seen[key]["seasons"]:
+                seen[key]["seasons"].append(s)
+
+        results = sorted(seen.values(), key=lambda x: x["games_played"], reverse=True)
+        for p in results:
+            p["seasons"] = sorted(p["seasons"])
+            # Label starters vs backups heuristically (>= 10 games = starter)
+            if p["games_played"] >= 10:
+                p["depth_chart"] = "Starter"
+                p["is_starter"] = True
+            else:
+                p["depth_chart"] = "Backup / Rotational"
+                p["is_starter"] = False
+
+        return results[:limit]
+
+    except Exception as e:
+        print(f"search_players error: {e}")
+        return []
+
+
+def get_player_game_rows(name_or_id: str, season: Optional[int] = None) -> list:
+    """Fetch all individual game rows for a player by display name (or partial match)."""
+    client = get_client()
+    q = name_or_id.strip()
+    try:
+        query = (
+            client.table("player_game_stats")
+            .select("*")
+            .ilike("player_display_name", f"%{q}%")
+        )
+        if season is not None:
+            query = query.eq("season", int(season))
+
+        # Paginate
+        all_rows = []
+        offset = 0
+        page_size = 500
+        while True:
+            response = query.range(offset, offset + page_size - 1).execute()
+            rows = response.data or []
+            if not rows:
+                break
+            all_rows.extend(rows)
+            if len(rows) < page_size:
+                break
+            offset += page_size
+
+        return all_rows
+    except Exception as e:
+        print(f"get_player_game_rows error: {e}")
+        return []
+
+
+def get_player_meta(name_or_id: str, rows: list) -> dict:
+    """Extract player metadata from game rows (falls back to name if no rows)."""
+    if rows:
+        r = rows[0]
+        return {
+            "player_id": r.get("player_id", ""),
+            "name": r.get("player_display_name", name_or_id),
+            "team": r.get("team", ""),
+            "position": r.get("position", ""),
+            "position_group": r.get("position_group", ""),
+            "games_played": len(rows),
+        }
+    return {
+        "player_id": "",
+        "name": name_or_id,
+        "team": "",
+        "position": "",
+        "position_group": "",
+        "games_played": 0,
+    }
