@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.routes_matchups import router as matchups_router, load_model_pipeline
 from app.api.routes_standings import router as standings_router
 from app.api.routes_analytics import router as analytics_router
+from app.api.routes_comparison import router as comparison_router
 
 
 @asynccontextmanager
@@ -40,6 +41,7 @@ app.add_middleware(
 app.include_router(matchups_router, prefix="/api")
 app.include_router(standings_router, prefix="/api")
 app.include_router(analytics_router, prefix="/api")
+app.include_router(comparison_router, prefix="/api")
 
 
 @app.get("/")
