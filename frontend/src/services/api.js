@@ -52,6 +52,26 @@ export const getPlayerLeaders = (season, limit = 10, search = '') => {
   return apiFetch(`/api/player-leaders?${params.toString()}`);
 };
 
+// ── Player Comparison ─────────────────────────────────────────────────────
+
+/** Typeahead autocomplete search for any player (starters & backups) */
+export const searchPlayers = (q, { position, season, limit = 20 } = {}) => {
+  const params = new URLSearchParams({ q });
+  if (position) params.set('position', position);
+  if (season) params.set('season', season);
+  if (limit) params.set('limit', limit);
+  return apiFetch(`/api/players/search?${params.toString()}`);
+};
+
+/** Side-by-side season comparison for two named players */
+export const comparePlayers = (player1, player2, season = '2026') => {
+  const params = new URLSearchParams({ player1, player2, season });
+  return apiFetch(`/api/players/compare?${params.toString()}`);
+};
+
+/** Curated rivalry presets for the Player Comparison page */
+export const getComparisonPresets = () => apiFetch('/api/players/presets');
+
 export { API_URL };
 
 
