@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { Header } from './components/layout/Header';
 import { MatchupGrid } from './components/matchups/MatchupGrid';
-import { ModelAnalytics } from './components/analytics/ModelAnalytics';
+import { PlayerComparison } from './components/comparison/PlayerComparison';
 import { StandingsLeaderboard } from './components/leaderboard/StandingsLeaderboard';
 import { TeamLeaderboard } from './components/analytics/TeamLeaderboard';
 import { AlertCircle, RefreshCw, Cpu } from 'lucide-react';
@@ -185,10 +185,10 @@ export function App() {
         </div>
       ) : (
         <main>
-          {activeTab === 'matchups'  && <MatchupGrid games={games} isLoading={isLoading} />}
-          {activeTab === 'analytics' && <ModelAnalytics />}
+          {activeTab === 'matchups'    && <MatchupGrid games={games} isLoading={isLoading} />}
+          {activeTab === 'comparison'  && <PlayerComparison season={season} />}
           {activeTab === 'leaderboard' && <StandingsLeaderboard />}
-          {activeTab === 'teams'     && <TeamLeaderboard />}
+          {activeTab === 'teams'       && <TeamLeaderboard />}
         </main>
       )}
 
