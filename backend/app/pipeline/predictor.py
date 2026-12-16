@@ -103,7 +103,7 @@ def load_inputs(start_season: int = 2025, predict_season: int = 2026):
     wanted_ps = [
         # Identity
         "player_id", "player_name", "player_display_name", "position", "position_group",
-        "season", "week", "season_type", "game_id", "team", "opponent_team",
+        "season", "week", "season_type", "game_id", "team", "recent_team", "opponent_team",
         # Passing
         "completions", "attempts", "passing_yards", "passing_tds", "passing_interceptions",
         "sacks_suffered", "sack_yards_lost", "passing_air_yards", "passing_yards_after_catch",
@@ -136,9 +136,18 @@ def load_inputs(start_season: int = 2025, predict_season: int = 2026):
     ps_dfs = []
     for s in seasons:
         try:
-            ps_s = nfl.load_player_stats([s])
+            try:
+                ps_s = nfl.load_player_stats([s], summary_level="week")
+            except TypeError:
+                ps_s = nfl.load_player_stats([s])
             sub_cols = [c for c in wanted_ps if c in ps_s.columns]
-            ps_dfs.append(ps_s.select(sub_cols).to_pandas())
+            if sub_cols:
+                ps_pd = ps_s.select(sub_cols).to_pandas()
+                if "team" not in ps_pd.columns and "recent_team" in ps_pd.columns:
+                    ps_pd["team"] = ps_pd["recent_team"]
+                if "season" not in ps_pd.columns:
+                    ps_pd["season"] = s
+                ps_dfs.append(ps_pd)
             del ps_s
             dl.cache.clear()
             gc.collect()
@@ -149,14 +158,48 @@ def load_inputs(start_season: int = 2025, predict_season: int = 2026):
     del ps_dfs
     gc.collect()
 
+    # Backfill game_id from schedule if missing or null (handles nflverse stats_player schemas without game_id)
+    if not player_stats.empty and not schedule.empty:
+        if "team" not in player_stats.columns and "recent_team" in player_stats.columns:
+            player_stats["team"] = player_stats["recent_team"]
+        if "game_id" not in player_stats.columns:
+            player_stats["game_id"] = None
+
+        missing_gid = player_stats["game_id"].isna() | (player_stats["game_id"].astype(str).str.strip().isin(["", "None", "nan"]))
+        if missing_gid.any() and {"season", "week", "team"}.issubset(player_stats.columns):
+            sched_gid_map = {}
+            for s_row in schedule.itertuples(index=False):
+                s_yr = int(s_row.season)
+                s_wk = int(s_row.week)
+                gid = str(s_row.game_id)
+                for raw_t in (str(s_row.home_team), str(s_row.away_team)):
+                    sched_gid_map[(s_yr, s_wk, raw_t)] = gid
+                    sched_gid_map[(s_yr, s_wk, TEAM_NORM.get(raw_t, raw_t))] = gid
+
+            def _lookup_gid(r):
+                try:
+                    t_raw = str(r["team"]).strip()
+                    t_norm = TEAM_NORM.get(t_raw, t_raw)
+                    return sched_gid_map.get((int(r["season"]), int(r["week"]), t_norm)) or sched_gid_map.get((int(r["season"]), int(r["week"]), t_raw))
+                except (ValueError, TypeError, KeyError):
+                    return None
+
+            player_stats.loc[missing_gid, "game_id"] = player_stats.loc[missing_gid].apply(_lookup_gid, axis=1)
+
     # 4. Injuries
-    wanted_inj = ["season", "week", "team", "full_name", "position", "report_status", "practice_status", "report_primary_injury", "date_modified"]
+    wanted_inj = ["season", "week", "team", "full_name", "player_name", "position", "report_status", "practice_status", "report_primary_injury", "date_modified"]
     inj_dfs = []
     for s in seasons:
         try:
             inj_s = nfl.load_injuries([s])
             sub_cols = [c for c in wanted_inj if c in inj_s.columns]
-            inj_dfs.append(inj_s.select(sub_cols).to_pandas())
+            if sub_cols:
+                inj_pd = inj_s.select(sub_cols).to_pandas()
+                if "full_name" not in inj_pd.columns and "player_name" in inj_pd.columns:
+                    inj_pd["full_name"] = inj_pd["player_name"]
+                if "season" not in inj_pd.columns:
+                    inj_pd["season"] = s
+                inj_dfs.append(inj_pd)
             del inj_s
             dl.cache.clear()
             gc.collect()
@@ -167,14 +210,53 @@ def load_inputs(start_season: int = 2025, predict_season: int = 2026):
     del inj_dfs
     gc.collect()
 
-    # 5. Depth Charts
+    # 5. Depth Charts (supports legacy <2025 schema and 2025+ dt/team/player_name/pos_abb/pos_rank schema)
     wanted_dc = ["season", "week", "club_code", "full_name", "position", "depth_team", "depth_position"]
+    modern_dc_cols = ["dt", "team", "player_name", "pos_abb", "pos_rank", "pos_name", "pos_slot"]
     dc_dfs = []
     for s in seasons:
         try:
             dc_s = nfl.load_depth_charts([s])
-            sub_cols = [c for c in wanted_dc if c in dc_s.columns]
-            dc_dfs.append(dc_s.select(sub_cols).to_pandas())
+            avail = set(dc_s.columns)
+            if {"club_code", "full_name", "depth_team"}.issubset(avail):
+                sub_cols = [c for c in wanted_dc if c in avail]
+                dc_pd = dc_s.select(sub_cols).to_pandas()
+                if "season" not in dc_pd.columns:
+                    dc_pd["season"] = s
+                dc_dfs.append(dc_pd)
+            elif {"team", "player_name", "pos_abb", "pos_rank"}.issubset(avail):
+                sub_cols = [c for c in modern_dc_cols if c in avail]
+                dc_pd = dc_s.select(sub_cols).to_pandas()
+                dc_pd = dc_pd.rename(columns={
+                    "team": "club_code",
+                    "player_name": "full_name",
+                    "pos_abb": "position",
+                    "pos_rank": "depth_team",
+                    "pos_name": "depth_position",
+                })
+                dc_pd["season"] = s
+                if "dt" in dc_pd.columns:
+                    dt_parsed = pd.to_datetime(dc_pd["dt"], errors="coerce", utc=True).dt.tz_localize(None)
+                    dc_pd["_dt"] = dt_parsed
+                    sched_s = schedule[schedule["season"] == s] if not schedule.empty else pd.DataFrame()
+                    if not sched_s.empty:
+                        week_ends = sched_s.groupby("week")["gameday"].max().sort_index()
+                        wk_vals = week_ends.index.to_numpy()
+                        end_dates = pd.to_datetime(week_ends).to_numpy(dtype="datetime64[ns]")
+                        dt_dates = dt_parsed.dt.normalize().to_numpy(dtype="datetime64[ns]")
+                        indices = np.clip(np.searchsorted(end_dates, dt_dates, side="left"), 0, len(wk_vals) - 1)
+                        dc_pd["week"] = np.where(pd.isna(dt_parsed), int(wk_vals[-1]), wk_vals[indices])
+                    else:
+                        dc_pd["week"] = 1
+                    # Keep the latest snapshot per (season, week, club_code, position, full_name)
+                    dc_pd = dc_pd.sort_values("_dt").drop_duplicates(
+                        subset=["season", "week", "club_code", "position", "full_name"],
+                        keep="last",
+                    )
+                else:
+                    dc_pd["week"] = 1
+                keep_cols = [c for c in wanted_dc if c in dc_pd.columns]
+                dc_dfs.append(dc_pd[keep_cols])
             del dc_s
             dl.cache.clear()
             gc.collect()
@@ -280,14 +362,27 @@ def get_injury_severity(status: str) -> float:
 
 def build_injury_database(injuries: pd.DataFrame, depth_charts: pd.DataFrame, player_stats: pd.DataFrame = None):
     """Aggregate position-weighted injury impact and construct dynamic active starting QB resolver."""
-    inj_df = injuries.dropna(subset=["season", "week", "team"]).copy() if injuries is not None and not injuries.empty else pd.DataFrame()
+    inj_req = {"season", "week", "team"}
+    inj_df = (
+        injuries.dropna(subset=["season", "week", "team"]).copy()
+        if injuries is not None and not injuries.empty and inj_req.issubset(injuries.columns)
+        else pd.DataFrame()
+    )
     if not inj_df.empty:
+        for col, default in [("full_name", ""), ("position", ""), ("report_status", ""), ("practice_status", ""), ("report_primary_injury", "")]:
+            if col not in inj_df.columns:
+                inj_df[col] = default
         inj_df["week"] = pd.to_numeric(inj_df["week"], errors="coerce").fillna(1).astype(int)
         inj_df["season"] = pd.to_numeric(inj_df["season"], errors="coerce").fillna(2024).astype(int)
         inj_df["team_norm"] = inj_df["team"].replace(TEAM_NORM)
         inj_df["severity"] = inj_df["report_status"].apply(get_injury_severity)
 
-    dc_df = depth_charts.dropna(subset=["season", "week"]).copy() if depth_charts is not None and not depth_charts.empty else pd.DataFrame()
+    dc_req = {"season", "week", "club_code", "full_name", "position", "depth_team"}
+    dc_df = (
+        depth_charts.dropna(subset=["season", "week"]).copy()
+        if depth_charts is not None and not depth_charts.empty and dc_req.issubset(depth_charts.columns)
+        else pd.DataFrame()
+    )
     if not dc_df.empty:
         dc_df["week"] = pd.to_numeric(dc_df["week"], errors="coerce").fillna(1).astype(int)
         dc_df["season"] = pd.to_numeric(dc_df["season"], errors="coerce").fillna(2024).astype(int)
@@ -375,20 +470,31 @@ def build_injury_database(injuries: pd.DataFrame, depth_charts: pd.DataFrame, pl
     team_week_passers = defaultdict(list)
     if player_stats is not None and not player_stats.empty:
         ps_clean = player_stats.copy()
-        ps_clean["team_norm"] = ps_clean["team"].replace(TEAM_NORM)
-        for (gid, t), g_ps in ps_clean.groupby(["game_id", "team_norm"]):
-            qbs = g_ps[g_ps["attempts"] > 0].sort_values("attempts", ascending=False)
-            if not qbs.empty:
-                top_p = qbs.iloc[0]
-                game_passers[(str(gid), str(t))] = str(top_p["player_display_name"])
+        if "team" not in ps_clean.columns and "recent_team" in ps_clean.columns:
+            ps_clean["team"] = ps_clean["recent_team"]
+        if "team" in ps_clean.columns:
+            ps_clean["team_norm"] = ps_clean["team"].replace(TEAM_NORM)
+            ps_clean["attempts"] = pd.to_numeric(ps_clean.get("attempts", 0), errors="coerce").fillna(0)
+            if "player_display_name" not in ps_clean.columns:
+                ps_clean["player_display_name"] = ps_clean.get("player_name", "Unknown")
 
-        for (s, w, t), g_ps in ps_clean.groupby(["season", "week", "team_norm"]):
-            qbs = g_ps[g_ps["attempts"] > 0].sort_values("attempts", ascending=False)
-            if not qbs.empty:
-                team_week_passers[(int(s), int(w), str(t))] = [
-                    {"name": str(r["player_display_name"]), "attempts": int(r["attempts"])}
-                    for _, r in qbs.iterrows()
-                ]
+            if "game_id" in ps_clean.columns:
+                ps_with_gid = ps_clean[ps_clean["game_id"].notna() & (ps_clean["game_id"].astype(str).str.strip() != "")]
+                for (gid, t), g_ps in ps_with_gid.groupby(["game_id", "team_norm"]):
+                    qbs = g_ps[g_ps["attempts"] > 0].sort_values("attempts", ascending=False)
+                    if not qbs.empty:
+                        top_p = qbs.iloc[0]
+                        game_passers[(str(gid), str(t))] = str(top_p["player_display_name"] or top_p.get("player_name") or "Unknown")
+
+            if {"season", "week"}.issubset(ps_clean.columns):
+                ps_sw = ps_clean.dropna(subset=["season", "week"])
+                for (s, w, t), g_ps in ps_sw.groupby(["season", "week", "team_norm"]):
+                    qbs = g_ps[g_ps["attempts"] > 0].sort_values("attempts", ascending=False)
+                    if not qbs.empty:
+                        team_week_passers[(int(s), int(w), str(t))] = [
+                            {"name": str(r["player_display_name"] or r.get("player_name") or "Unknown"), "attempts": int(r["attempts"])}
+                            for _, r in qbs.iterrows()
+                        ]
 
     # 4. Dynamic Starting QB Resolver function
     def resolve_starting_qb(season: int, week: int, team: str, game_id: str = None, is_completed: bool = False) -> str:
@@ -477,7 +583,10 @@ def build_pregame_features(
 
     ps_clean = player_stats.copy() if player_stats is not None and not player_stats.empty else pd.DataFrame()
     if not ps_clean.empty:
-        ps_clean["team_norm"] = ps_clean["team"].replace(TEAM_NORM)
+        if "team" not in ps_clean.columns and "recent_team" in ps_clean.columns:
+            ps_clean["team"] = ps_clean["recent_team"]
+        if "team" in ps_clean.columns:
+            ps_clean["team_norm"] = ps_clean["team"].replace(TEAM_NORM)
 
     for game in schedule.itertuples(index=False):
         if active_season != game.season:
@@ -690,17 +799,18 @@ def build_pregame_features(
                 team_state["takeaways"] = 0.72 * team_state["takeaways"] + 0.28 * values["def_takeaway"]
 
         # Update QB rolling stats from player stats for completed game
-        if not ps_clean.empty:
-            game_qb_stats = ps_clean[ps_clean["game_id"] == game.game_id]
+        if not ps_clean.empty and "game_id" in ps_clean.columns:
+            game_qb_stats = ps_clean[ps_clean["game_id"].astype(str) == str(game.game_id)]
             for qb_row in game_qb_stats.itertuples():
                 p_name = getattr(qb_row, "player_name", "")
                 p_display = getattr(qb_row, "player_display_name", "")
-                plays_cnt = getattr(qb_row, "attempts", 0) or 0
+                raw_att = getattr(qb_row, "attempts", 0)
+                plays_cnt = int(raw_att) if raw_att is not None and not pd.isna(raw_att) else 0
                 if plays_cnt > 0:
-                    epa_val = getattr(qb_row, "passing_epa", 0.0) or 0.0
-                    cpoe_val = getattr(qb_row, "passing_cpoe", 0.0) or 0.0
-                    if np.isnan(epa_val): epa_val = 0.0
-                    if np.isnan(cpoe_val): cpoe_val = 0.0
+                    raw_epa = getattr(qb_row, "passing_epa", 0.0)
+                    raw_cpoe = getattr(qb_row, "passing_cpoe", 0.0)
+                    epa_val = 0.0 if (raw_epa is None or pd.isna(raw_epa)) else float(raw_epa)
+                    cpoe_val = 0.0 if (raw_cpoe is None or pd.isna(raw_cpoe)) else float(raw_cpoe)
                     for name_key in [p_name, p_display, normalize_player_name(p_name), normalize_player_name(p_display)]:
                         if name_key:
                             hist = qb_history[name_key]
