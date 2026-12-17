@@ -2,27 +2,40 @@ name: NFL Data Sync (nflreadpy → Supabase)
 
 on:
   schedule:
-    # 1. Thursday 10:00 PM PST (Friday 06:00 UTC) — After Thursday Night Football
-    - cron: '0 6 * * 5'
-    # 2. Friday 4:00 PM PST (Saturday 00:00 UTC) — Final Week Injury Designations
-    - cron: '0 0 * * 6'
-    # 3. Sunday 1:45 PM PST (Sunday 21:45 UTC) — After Early Slate Games Finish
-    - cron: '45 21 * * 0'
-    # 4. Sunday 5:00 PM PST (Monday 01:00 UTC) — After Afternoon Slate Games Finish
-    - cron: '0 1 * * 1'
-    # 5. Sunday 10:00 PM PST (Monday 06:00 UTC) — After Sunday Night Football
-    - cron: '0 6 * * 1'
-    # 6. Monday 10:00 PM PST (Tuesday 06:00 UTC) — After Monday Night Football
-    - cron: '0 6 * * 2'
+    # GitHub Actions cron runs in UTC.
+    # nflverse publishes daily injuries/depth_charts/rosters at ~07:00 UTC and
+    # updates PBP/player_stats nightly + Wed->Thu night for NFL stat corrections.
+    # Off-peak minutes (:30 / :45) avoid top-of-hour GitHub Actions queue delays.
+
+    # 1. Thursday 07:30 UTC (Wed 11:30 PM PST / Thu 12:30 AM PDT) — Official NFL stat corrections + Wed injury reports
+    - cron: '30 7 * * 4'
+    # 2. Friday 07:30 UTC (Thu 11:30 PM PST / Fri 12:30 AM PDT) — Post-TNF stats + Thu injury/depth chart updates
+    - cron: '30 7 * * 5'
+    # 3. Saturday 07:30 UTC (Fri 11:30 PM PST / Sat 12:30 AM PDT) — Final Friday injury designations & depth charts
+    - cron: '30 7 * * 6'
+    # 4. Sunday 07:30 UTC (Sat 11:30 PM PST / Sun 12:30 AM PDT) — Post-Saturday games (late season) + Sun injury/depth updates
+    - cron: '30 7 * * 0'
+    # 5. Sunday 22:30 UTC (Sun 2:30 PM PST / 3:30 PM PDT) — After Early Slate (1:00 PM ET) games + OT finish
+    - cron: '30 22 * * 0'
+    # 6. Monday 01:45 UTC (Sun 5:45 PM PST / 6:45 PM PDT) — After Afternoon Slate (4:05/4:25 PM ET) games + OT finish
+    - cron: '45 1 * * 1'
+    # 7. Monday 07:30 UTC (Sun 11:30 PM PST / Mon 12:30 AM PDT) — Post-SNF stats + nightly nflverse/roster refresh
+    - cron: '30 7 * * 1'
+    # 8. Tuesday 07:30 UTC (Mon 11:30 PM PST / Tue 12:30 AM PDT) — Post-MNF (incl. doubleheaders) + nightly refresh
+    - cron: '30 7 * * 2'
 
   # Allows manual triggering anytime from GitHub web UI ("Actions" tab -> "Run workflow")
   workflow_dispatch:
+
+concurrency:
+  group: nfl-data-sync
+  cancel-in-progress: false
 
 jobs:
   sync:
     name: Ingest NFL Data to Supabase
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     steps:
       - name: Checkout Repository
@@ -33,6 +46,7 @@ jobs:
         with:
           python-version: '3.11'
           cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
 
       - name: Install Dependencies
         run: |
@@ -42,6 +56,7 @@ jobs:
       - name: Run Ingestion Pipeline
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL || 'https://aiesymlaxxpqatflouje.supabase.co' }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY || 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImFpZXN5bWxheHhwcWF0ZmxvdWplIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTE3NDU5NTcsImV4cCI6MjEwNzMyMTk1N30.vVdpofYbMv4_ExgBxdXtwqTUQQEcj8SRihOBiOGjXGI' }}
           INGEST_START_SEASON: 2025
           INGEST_PREDICT_SEASON: 2026
@@ -49,9 +64,12 @@ jobs:
           python backend/scripts/ingest_to_supabase.py
 
       - name: Notify Render Web Service (Cache Refresh)
-        if: env.RENDER_APP_URL != ''
         env:
           RENDER_APP_URL: ${{ secrets.RENDER_APP_URL }}
         run: |
+          if [ -z "${RENDER_APP_URL}" ]; then
+            echo "RENDER_APP_URL secret is not set; skipping Render cache refresh."
+            exit 0
+          fi
           echo "Pinging Render /api/refresh to update active in-memory cache..."
-          curl -s -X POST "${RENDER_APP_URL}/api/refresh" || true
+          curl -fsS --max-time 60 -X POST "${RENDER_APP_URL%/}/api/refresh" || echo "Warning: Render refresh ping failed (service may be waking up)."

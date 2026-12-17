@@ -19,7 +19,7 @@ import math
 import os
 import sys
 import traceback
-from datetime import datetime
+from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
@@ -46,7 +46,7 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", DEFAULT_SUPABASE_URL)
 SUPABASE_KEY = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY", DEFAULT_SUPABASE_KEY)
 START_SEASON = int(os.environ.get("INGEST_START_SEASON", 2025))
 PREDICT_SEASON = int(os.environ.get("INGEST_PREDICT_SEASON", 2026))
-BATCH_SIZE = 400  # Rows per Supabase upsert batch
+BATCH_SIZE = 250  # Rows per Supabase upsert/insert batch
 
 
 def get_client():
@@ -160,12 +160,14 @@ def df_row_to_game_dict(row) -> dict:
 
 def ps_row_to_dict(row) -> dict:
     """Convert a player_stats DataFrame row to a player_game_stats table dict."""
+    raw_team = safe_str(row.get("team")) or safe_str(row.get("recent_team")) or ""
+    norm_team = predictor.TEAM_NORM.get(raw_team, raw_team)
     return {
-        "game_id": str(row.get("game_id", "")),
+        "game_id": safe_str(row.get("game_id")) or "",
         "player_id": safe_str(row.get("player_id")),
         "player_name": safe_str(row.get("player_name")),
-        "player_display_name": str(row.get("player_display_name") or row.get("player_name") or "Unknown"),
-        "team": str(row.get("team", "")),
+        "player_display_name": safe_str(row.get("player_display_name")) or safe_str(row.get("player_name")) or "Unknown",
+        "team": norm_team,
         "position": safe_str(row.get("position")),
         "position_group": safe_str(row.get("position_group")),
         "season": safe_int(row.get("season"), default=2026),
@@ -290,48 +292,25 @@ def main():
     models, weights = predictor.fit_forecaster(completed, scores)
     print(f"  Weights: {weights}")
 
-    # ── Step 4: Upload games to Supabase ─────────────────────────────────
-    print("\n[4/6] Uploading games to Supabase...")
-    # Clear existing games first for a clean seed
-    client.table("player_game_stats").delete().neq("id", -1).execute()
-    client.table("games").delete().neq("game_id", "").execute()
+    # ── Prepare all payloads in memory before mutating Supabase ──────────
+    game_rows = [df_row_to_game_dict(row) for _, row in model_data.iterrows()]
+    completed_game_ids = set(model_data.dropna(subset=["home_score", "away_score"])["game_id"].astype(str))
 
-    game_rows = []
-    for _, row in model_data.iterrows():
-        game_rows.append(df_row_to_game_dict(row))
-    batch_upsert(client, "games", game_rows, on_conflict="game_id")
-    print(f"  ✅ Uploaded {len(game_rows)} games")
-
-    # ── Step 5: Upload player stats to Supabase ──────────────────────────
-    print("\n[5/6] Uploading player game stats to Supabase...")
-    # Only insert stats for completed games that exist in our games table
-    completed_game_ids = set(model_data.dropna(subset=["home_score"])["game_id"].astype(str))
-
+    ps_rows = []
     if player_stats is not None and not player_stats.empty:
-        # Filter to REG season and completed games
         ps_reg = player_stats[
-            player_stats["season_type"].fillna("REG").str.upper() == "REG"
+            player_stats["season_type"].fillna("REG").astype(str).str.upper() == "REG"
         ] if "season_type" in player_stats.columns else player_stats
 
-        ps_filtered = ps_reg[ps_reg["game_id"].astype(str).isin(completed_game_ids)]
-        print(f"  Filtering {len(player_stats)} total → {len(ps_filtered)} rows for completed games")
-
-        ps_rows = []
-        for _, row in ps_filtered.iterrows():
-            ps_rows.append(ps_row_to_dict(row))
-
-        if ps_rows:
-            batch_insert(client, "player_game_stats", ps_rows)
-            print(f"  ✅ Uploaded {len(ps_rows)} player stat rows")
+        if "game_id" in ps_reg.columns:
+            ps_filtered = ps_reg[ps_reg["game_id"].astype(str).isin(completed_game_ids)]
+            print(f"  Filtering {len(player_stats)} total → {len(ps_filtered)} rows for completed games")
+            for _, row in ps_filtered.iterrows():
+                d = ps_row_to_dict(row)
+                if d["game_id"] and d["team"]:
+                    ps_rows.append(d)
         else:
-            print("  ⚠️ No player stats to upload")
-    else:
-        print("  ⚠️ No player stats available from nflreadpy")
-
-    # ── Step 6: Upload model evaluation scores ───────────────────────────
-    print("\n[6/6] Uploading model evaluation scores...")
-    # Clear existing evaluations
-    client.table("model_evaluations").delete().neq("id", -1).execute()
+            print("  ⚠️ 'game_id' column missing from player_stats; skipping player_game_stats upload")
 
     eval_rows = []
     for _, row in scores.iterrows():
@@ -345,13 +324,42 @@ def main():
             "log_loss": float(row["log_loss"]),
             "weight": float(weights.get(model_name, 0.5)),
         })
+
+    # ── Step 4: Upload games to Supabase ─────────────────────────────────
+    print("\n[4/6] Upserting games to Supabase...")
+    batch_upsert(client, "games", game_rows, on_conflict="game_id")
+    print(f"  ✅ Upserted {len(game_rows)} games")
+
+    # ── Step 5: Upload player stats to Supabase ──────────────────────────
+    print("\n[5/6] Uploading player game stats to Supabase...")
+    if ps_rows:
+        # Delete existing player stats in small game_id batches to avoid PostgREST timeouts
+        all_game_ids = [r["game_id"] for r in game_rows]
+        for i in range(0, len(all_game_ids), 30):
+            chunk = all_game_ids[i : i + 30]
+            client.table("player_game_stats").delete().in_("game_id", chunk).execute()
+        batch_insert(client, "player_game_stats", ps_rows)
+        print(f"  ✅ Uploaded {len(ps_rows)} player stat rows")
+    else:
+        print("  ⚠️ No player stats available to upload (preserving existing rows)")
+
+    # ── Step 6: Upload model evaluation scores ───────────────────────────
+    print("\n[6/6] Uploading model evaluation scores...")
     if eval_rows:
+        client.table("model_evaluations").delete().neq("id", -1).execute()
         batch_insert(client, "model_evaluations", eval_rows)
         print(f"  ✅ Uploaded {len(eval_rows)} evaluation rows")
 
-    # Update sync status
-    latest_week = int(model_data["week"].max()) if not model_data.empty else 1
-    latest_season = int(model_data["season"].max()) if not model_data.empty else PREDICT_SEASON
+    # Update sync status using latest completed week for the active season
+    if not completed.empty:
+        latest_season = int(completed["season"].max())
+        latest_week = int(completed.loc[completed["season"] == latest_season, "week"].max())
+    elif not model_data.empty:
+        latest_season = int(model_data["season"].max())
+        latest_week = 1
+    else:
+        latest_season = PREDICT_SEASON
+        latest_week = 1
 
     client.table("sync_status").upsert({
         "id": 1,
@@ -359,12 +367,13 @@ def main():
         "latest_week": latest_week,
         "status": "ready",
         "error": None,
+        "last_synced_at": datetime.now(timezone.utc).isoformat(),
     }).execute()
 
     print("\n" + "=" * 70)
     print("✅ Supabase ingestion complete!")
     print(f"   Games: {len(game_rows)}")
-    print(f"   Player stats: {len(ps_rows) if 'ps_rows' in dir() else 0}")
+    print(f"   Player stats: {len(ps_rows)}")
     print(f"   Model evals: {len(eval_rows)}")
     print(f"   Latest season: {latest_season}, Week: {latest_week}")
     print("=" * 70)
@@ -376,4 +385,13 @@ if __name__ == "__main__":
     except Exception as e:
         traceback.print_exc()
         print(f"\n❌ Ingestion failed: {e}")
+        try:
+            get_client().table("sync_status").upsert({
+                "id": 1,
+                "status": "error",
+                "error": str(e)[:500],
+                "last_synced_at": datetime.now(timezone.utc).isoformat(),
+            }).execute()
+        except Exception:
+            pass
         sys.exit(1)

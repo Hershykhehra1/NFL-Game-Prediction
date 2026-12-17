@@ -1,11 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Shield, BarChart3, Trophy, TrendingUp, Calendar, RefreshCw, Clock, Menu, X, ChevronDown } from 'lucide-react';
+import { Shield, GitCompare, Trophy, TrendingUp, Calendar, RefreshCw, Clock, Menu, X, ChevronDown } from 'lucide-react';
 
 const TABS = [
-  { id: 'matchups',    label: 'Matchups',       Icon: Shield     },
-  { id: 'leaderboard', label: 'Leaderboard',    Icon: Trophy     },
-  { id: 'teams',       label: 'Power Rankings', Icon: TrendingUp },
-  { id: 'analytics',   label: 'Model Metrics',  Icon: BarChart3  },
+  { id: 'matchups',    label: 'Matchups',          Icon: Shield      },
+  { id: 'leaderboard', label: 'Leaderboard',       Icon: Trophy      },
+  { id: 'teams',       label: 'Power Rankings',    Icon: TrendingUp  },
+  { id: 'comparison',  label: 'Compare Players',   Icon: GitCompare  },
 ];
 
 export const Header = ({
